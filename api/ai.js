@@ -2,6 +2,25 @@ import { createHash, randomUUID } from "node:crypto";
 
 const WINDOW_MS = 60_000;
 const MAX_REQUESTS = 15;
+const MAX_REQUEST_BYTES = 3 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024;
+const ALLOWED_ATTACHMENT_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "application/pdf"]);
+
+function parseAttachments(input) {
+  if (input == null) return [];
+  if (!Array.isArray(input) || input.length > 8) throw new Error("Attach up to 8 supported files.");
+  let total = 0;
+  return input.map(file => {
+    if (!file || !ALLOWED_ATTACHMENT_TYPES.has(file.mimeType) || typeof file.data !== "string" ||
+        !file.data.length || !/^[A-Za-z0-9+/]*={0,2}$/.test(file.data)) {
+      throw new Error("Only PNG, JPG, WEBP, and PDF attachments are supported.");
+    }
+    const bytes = Math.floor(file.data.length * 3 / 4);
+    total += bytes;
+    if (total > MAX_ATTACHMENT_BYTES) throw new Error("Attachments exceed the 2 MB limit.");
+    return { inlineData: { mimeType: file.mimeType, data: file.data } };
+  });
+}
 
 async function checkRateLimit(req, res) {
   const url = process.env.UPSTASH_REDIS_REST_URL;
@@ -62,8 +81,11 @@ export default async function handler(req, res) {
     try { body = JSON.parse(body); } catch { return res.status(400).json({ error: "Invalid JSON." }); }
   }
   if (!body || typeof body !== "object") return res.status(400).json({ error: "Invalid request." });
-
   const action = body.action;
+  if ((action === "chat" || action === "generate") && Buffer.byteLength(JSON.stringify(body), "utf8") > MAX_REQUEST_BYTES) {
+    return res.status(413).json({ error: "Request exceeds the 3 MB limit. Remove an attachment or use a smaller file." });
+  }
+
   const model = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
   if (!/^gemini-[A-Za-z0-9.-]+$/.test(model)) {
     console.error("Invalid GEMINI_MODEL configuration:", model);
@@ -91,16 +113,25 @@ export default async function handler(req, res) {
     if (!contents.length || contents.length > 6 || contents[contents.length - 1].role !== "user") {
       return res.status(400).json({ error: "A user message is required." });
     }
+    let attachments;
+    try { attachments = parseAttachments(body.attachments); }
+    catch (error) { return res.status(400).json({ error: error.message }); }
+    contents[contents.length - 1].parts.push(...attachments);
     parts = { systemInstruction: { parts: [{ text: context }] }, contents };
   } else if (action === "generate") {
-    const material = String(body.material || "").slice(0, 18000);
+    const material = String(body.material || "");
     const mcq = Number(body.mcq), essay = Number(body.essay);
-    if (!material.trim() || !Number.isInteger(mcq) || mcq < 0 || mcq > 60 || !Number.isInteger(essay) || essay < 0 || essay > 30 || mcq + essay < 1) {
+    let attachments;
+    try { attachments = parseAttachments(body.attachments); }
+    catch (error) { return res.status(400).json({ error: error.message }); }
+    if (material.length > 50_000) return res.status(413).json({ error: "Lecture text exceeds the 50,000-character limit. Upload a smaller file." });
+    if ((!material.trim() && !attachments.length) || !Number.isInteger(mcq) || mcq < 0 || mcq > 60 || !Number.isInteger(essay) || essay < 0 || essay > 30 || mcq + essay < 1) {
       return res.status(400).json({ error: "Lecture text and valid question counts are required." });
     }
-    const language = /[\u0600-\u06ff]/.test(material) ? "Arabic" : "English";
-    const prompt = `Write exactly ${mcq} multiple-choice questions and exactly ${essay} essay questions using only the lecture below. Write questions and answers in ${language}. Each MCQ must have exactly four distinct options, one correct answer, answerIndex as a zero-based integer, and a clear step-by-step explanation. Each essay must have a useful model answer. For every question include source, copied verbatim as one continuous passage from the lecture that supports the answer. Return only JSON with this shape: {"mcq":[{"q":"...","opts":["...","...","...","..."],"answerIndex":0,"explanation":"...","source":"..."}],"essay":[{"q":"...","answer":"...","source":"..."}]}. Do not add Markdown or extra fields.\n\nLECTURE:\n${material}`;
-    parts = { contents: [{ role: "user", parts: [{ text: prompt }] }] };
+    const language = material.trim() ? (/[\u0600-\u06ff]/.test(material) ? "Arabic" : "English") : (body.lang === "ar" ? "Arabic" : "English");
+    const visualOnly = !material.trim();
+    const prompt = `Create exactly ${mcq} multiple-choice questions and exactly ${essay} essay questions from the actual lecture content provided${visualOnly ? " in the attached PDF/image" : ""}. Never use the file name or invent facts. Test distinct, meaningful concepts from the lecture; do not make fill-in-the-blank questions. Write in ${language}${visualOnly ? ", detecting the language in the lecture image and using the selected language only if unclear" : ""}. Each MCQ has exactly four different, relevant options, exactly one correct option, a zero-based answerIndex, and a short explanation of why it is correct. Do not reuse any option text across different MCQs. Essay items need a model answer. Give source as an exact supporting quote from the lecture text${visualOnly ? " or a brief transcription of visible lecture wording" : ""}. Return JSON only in this shape: {"mcq":[{"q":"...","opts":["...","...","...","..."],"answerIndex":0,"explanation":"...","source":"..."}],"essay":[{"q":"...","answer":"...","source":"..."}]}. Do not add Markdown or extra fields.${material.trim() ? `\n\nLECTURE CONTENT:\n${material}` : ""}`;
+    parts = { contents: [{ role: "user", parts: [{ text: prompt }, ...attachments] }] };
     generationConfig = { temperature: 0.2, maxOutputTokens: 7000, responseMimeType: "application/json" };
   } else if (action === "translate") {
     const text = String(body.text || "").slice(0, 3000);
@@ -182,9 +213,11 @@ export default async function handler(req, res) {
       const mcq = Array.isArray(bank.mcq) ? bank.mcq : [];
       const essay = Array.isArray(bank.essay) ? bank.essay : [];
       const lecture = String(body.material || "").replace(/\s+/g, " ").trim().toLowerCase();
-      const traced = q => typeof q.source === "string" && lecture.includes(q.source.replace(/\s+/g, " ").trim().toLowerCase());
+      const traced = q => typeof q.source === "string" && q.source.trim() &&
+        (lecture ? lecture.includes(q.source.replace(/\s+/g, " ").trim().toLowerCase()) : true);
       const validMCQ = mcq.length === Number(body.mcq) && mcq.every(q =>
         q && typeof q.q === "string" && q.q.trim() &&
+        !/_{2,}|fill\s+in\s+the\s+missing|complete\s+the\s+blank/i.test(q.q) &&
         Array.isArray(q.opts) && q.opts.length === 4 && q.opts.every(x => typeof x === "string" && x.trim()) &&
         new Set(q.opts.map(x => x.trim().toLowerCase())).size === 4 &&
         Number.isInteger(q.answerIndex) && q.answerIndex >= 0 && q.answerIndex < 4 &&
@@ -192,7 +225,14 @@ export default async function handler(req, res) {
       const validEssay = essay.length === Number(body.essay) && essay.every(q =>
         q && typeof q.q === "string" && q.q.trim() &&
         typeof q.answer === "string" && q.answer.trim() && traced(q));
-      if (!validMCQ || !validEssay) return res.status(502).json({ error: "The AI could not produce the requested number of lecture-verified questions. Try fewer questions or a longer lecture." });
+      const usedOptions = new Set();
+      const uniqueOptions = validMCQ && mcq.every(q => {
+        const keys = q.opts.map(option => option.trim().toLowerCase());
+        if (keys.some(key => usedOptions.has(key))) return false;
+        keys.forEach(key => usedOptions.add(key));
+        return true;
+      });
+      if (!validMCQ || !validEssay || !uniqueOptions) return res.status(502).json({ error: "The AI could not produce the requested number of distinct, lecture-verified questions. Try fewer questions or a longer lecture." });
       return res.status(200).json({ mcq, essay });
     }
     return res.status(200).json({ text });

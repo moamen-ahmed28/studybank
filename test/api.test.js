@@ -57,13 +57,18 @@ test("streams chat responses from Gemini", async () => {
     }));
     messages[7] = { role: "user", text: "latest message" };
     await handler({ method: "POST", headers: { "x-forwarded-for": "test-chat" }, body: {
-      action: "chat", lang: "en", messages,
+      action: "chat", lang: "en", messages, attachments: [
+        { mimeType: "image/png", data: "iVBORw0KGgo=" },
+        { mimeType: "application/pdf", data: "JVBERi0=" },
+      ],
     } }, res);
     assert.match(res.headers["Content-Type"], /text\/event-stream/);
     assert.match(res.body, /Hello there/);
     assert.equal(res.writableEnded, true);
     assert.equal(upstreamBody.contents.length, 6);
     assert.equal(upstreamBody.contents[5].parts[0].text, "latest message");
+    assert.deepEqual(upstreamBody.contents[5].parts[1], { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } });
+    assert.deepEqual(upstreamBody.contents[5].parts[2], { inlineData: { mimeType: "application/pdf", data: "JVBERi0=" } });
     assert.equal(upstreamBody.generationConfig.maxOutputTokens, 400);
     assert.match(upstreamBody.systemInstruction.parts[0].text, /1-3 sentences/);
   } finally {
@@ -172,6 +177,78 @@ test("returns only an exact-count question bank traced to the lecture", async ()
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.mcq.length, 1);
     assert.equal(res.body.essay.length, 1);
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+});
+
+test("generates verified questions from an image without sending its filename", async () => {
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  const oldFetch = globalThis.fetch;
+  let upstreamBody;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("redis.test")) return Response.json({ result: [1, 14, 0] });
+    upstreamBody = JSON.parse(options.body);
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({
+      mcq: [{ q: "Which label is shown?", opts: ["Cell", "Atom", "Force", "Mass"], answerIndex: 0, explanation: "The image labels the diagram as a cell.", source: "Cell diagram" }],
+      essay: [],
+    }) }] } }] });
+  };
+  try {
+    const res = response();
+    await handler({ method: "POST", headers: { "x-forwarded-for": "test-image-generate" }, body: {
+      action: "generate", material: "", attachments: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }],
+      mcq: 1, essay: 0, filename: "not-sent-to-the-model.png",
+    } }, res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(upstreamBody.contents[0].parts[1], { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } });
+    assert.doesNotMatch(upstreamBody.contents[0].parts[0].text, /not-sent-to-the-model/);
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+});
+
+test("rejects oversized lecture text without truncating it", async () => {
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ result: [1, 14, 0] });
+  try {
+    const res = response();
+    await handler({ method: "POST", headers: { "x-forwarded-for": "test-large-lecture" }, body: {
+      action: "generate", material: "x".repeat(50_001), mcq: 1, essay: 0,
+    } }, res);
+    assert.equal(res.statusCode, 413);
+    assert.match(res.body.error, /50,000-character limit/);
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+});
+
+test("rejects repeated answer options across generated MCQs", async () => {
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async url => String(url).includes("redis.test")
+    ? Response.json({ result: [1, 14, 0] })
+    : Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({
+      mcq: [
+        { q: "Which unit?", opts: ["Cell", "Atom", "Mass", "Force"], answerIndex: 0, explanation: "Source says cell.", source: "A cell is the basic unit of life." },
+        { q: "Which thing?", opts: ["Cell", "Molecule", "Energy", "Tissue"], answerIndex: 0, explanation: "Source says cell.", source: "A cell is the basic unit of life." },
+      ],
+      essay: [],
+    }) }] } }] });
+  try {
+    const res = response();
+    await handler({ method: "POST", headers: { "x-forwarded-for": "test-duplicate-options" }, body: {
+      action: "generate", material: "A cell is the basic unit of life.", mcq: 2, essay: 0,
+    } }, res);
+    assert.equal(res.statusCode, 502);
+    assert.match(res.body.error, /distinct, lecture-verified/);
   } finally {
     globalThis.fetch = oldFetch;
   }
