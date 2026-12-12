@@ -57,7 +57,7 @@ test("streams chat responses from Gemini", async () => {
     }));
     messages[7] = { role: "user", text: "latest message" };
     await handler({ method: "POST", headers: { "x-forwarded-for": "test-chat" }, body: {
-      action: "chat", lang: "en", questionContext: {
+      action: "chat", lang: "en", lecture: "uploaded lecture text", bank: [{ q: "uploaded bank question" }], questionContext: {
         question: "Which term?", options: ["Cell", "Atom", "Mass", "Force"],
         correctAnswer: "Cell", studentAnswer: "Atom",
       }, messages, attachments: [
@@ -68,13 +68,14 @@ test("streams chat responses from Gemini", async () => {
     assert.match(res.headers["Content-Type"], /text\/event-stream/);
     assert.match(res.body, /Hello there/);
     assert.equal(res.writableEnded, true);
-    assert.equal(upstreamBody.contents.length, 6);
-    assert.equal(upstreamBody.contents[5].parts[0].text, "latest message");
-    assert.deepEqual(upstreamBody.contents[5].parts[1], { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } });
-    assert.deepEqual(upstreamBody.contents[5].parts[2], { inlineData: { mimeType: "application/pdf", data: "JVBERi0=" } });
-    assert.equal(upstreamBody.generationConfig.maxOutputTokens, 1000);
+    assert.equal(upstreamBody.contents.length, 4);
+    assert.equal(upstreamBody.contents[3].parts[0].text, "latest message");
+    assert.deepEqual(upstreamBody.contents[3].parts[1], { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } });
+    assert.deepEqual(upstreamBody.contents[3].parts[2], { inlineData: { mimeType: "application/pdf", data: "JVBERi0=" } });
+    assert.equal(upstreamBody.generationConfig.maxOutputTokens, 700);
     assert.match(upstreamBody.systemInstruction.parts[0].text, /Which term/);
     assert.match(upstreamBody.systemInstruction.parts[0].text, /Give a detailed explanation when the user asks/);
+    assert.doesNotMatch(upstreamBody.systemInstruction.parts[0].text, /uploaded lecture text|uploaded bank question/);
   } finally {
     globalThis.fetch = oldFetch;
   }
@@ -119,6 +120,59 @@ test("rejects invalid audio MIME types", async () => {
       action: "transcribe", audio: "AAAA", mime: "text/plain",
     } }, res);
     assert.equal(res.statusCode, 400);
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+});
+
+test("sends audio only for fast transcription and returns the transcript", async () => {
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.GEMINI_MODEL = "gemini-3.1-flash-lite";
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  const oldFetch = globalThis.fetch;
+  let upstreamBody;
+  globalThis.fetch = async (url, options) => String(url).includes("redis.test")
+    ? Response.json({ result: [1, 14, 0] })
+    : (assert.match(String(url), /models\/gemini-3\.1-flash-lite:generateContent/),
+      upstreamBody = JSON.parse(options.body),
+      Response.json({ candidates: [{ content: { parts: [{ text: "hello world" }] } }] }));
+  try {
+    const res = response();
+    await handler({ method: "POST", headers: { "x-forwarded-for": "test-transcription" }, body: {
+      action: "transcribe", audio: "AAAA", mime: "audio/webm",
+      messages: [{ role: "user", text: "must not be sent" }],
+      lecture: "must not be sent", attachments: [{ mimeType: "application/pdf", data: "JVBERi0=" }],
+    } }, res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, { text: "hello world" });
+    assert.equal(upstreamBody.generationConfig.maxOutputTokens, 250);
+    assert.equal(upstreamBody.contents.length, 1);
+    assert.equal(upstreamBody.contents[0].parts.length, 2);
+    assert.deepEqual(upstreamBody.contents[0].parts[1], { inline_data: { mime_type: "audio/webm", data: "AAAA" } });
+    assert.match(upstreamBody.contents[0].parts[0].text, /Return only the spoken words/);
+    assert.doesNotMatch(JSON.stringify(upstreamBody), /must not be sent/);
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+});
+
+test("returns the transcription server's actual failure reason", async () => {
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async url => String(url).includes("redis.test")
+    ? Response.json({ result: [1, 14, 0] })
+    : new Response('{"error":{"message":"unsupported audio encoding"}}', { status: 400 });
+  try {
+    const res = response();
+    await handler({ method: "POST", headers: { "x-forwarded-for": "test-transcription-error" }, body: {
+      action: "transcribe", audio: "AAAA", mime: "audio/webm",
+    } }, res);
+    assert.equal(res.statusCode, 502);
+    assert.match(res.body.error, /AI server HTTP 400/);
+    assert.match(res.body.error, /unsupported audio encoding/);
   } finally {
     globalThis.fetch = oldFetch;
   }

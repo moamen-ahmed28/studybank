@@ -101,7 +101,8 @@ export default async function handler(req, res) {
   }
   if (!body || typeof body !== "object") return res.status(400).json({ error: "Invalid request." });
   const action = body.action;
-  if ((action === "chat" || action === "generate") && Buffer.byteLength(JSON.stringify(body), "utf8") > MAX_REQUEST_BYTES) {
+  if ((action === "chat" || action === "generate" || action === "transcribe") && Buffer.byteLength(JSON.stringify(body), "utf8") > MAX_REQUEST_BYTES) {
+    if (action === "transcribe") return res.status(413).json({ error: "Audio request exceeds the 3 MB limit. Record a shorter clip and try again." });
     return res.status(413).json({ error: "Request exceeds the 3 MB limit. Remove an attachment or use a smaller file." });
   }
 
@@ -111,26 +112,22 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "AI model configuration is invalid." });
   }
   let parts;
-  let generationConfig = { temperature: 0.4, maxOutputTokens: action === "chat" ? 1000 : 500 };
+  let generationConfig = { temperature: 0.4, maxOutputTokens: action === "chat" ? 700 : action === "transcribe" ? 250 : 500 };
   if (action === "chat") {
     if (!Array.isArray(body.messages) || body.messages.length > 12) {
       return res.status(400).json({ error: "Invalid conversation." });
     }
     const lang = body.lang === "ar" ? "Egyptian Arabic" : "English";
-    const lecture = String(body.lecture || "").slice(0, 18000);
-    const bank = Array.isArray(body.bank) ? body.bank.slice(0, 30) : [];
     const context = [
       "You are Lucid AI, an interactive study companion. Answer general questions too; do not restrict yourself to the lecture. Usually answer concisely with clear paragraphs or short numbered steps. Give a detailed explanation when the user asks. Never cut off a requested explanation. Render math in readable Unicode/plain text (for example 1 / x^n, ∞, →, x², √, ÷, ≤, ≥, π); do not use $ delimiters, LaTeX commands, or Markdown bold stars.",
       `The interface language is ${lang}, but reply in the language of the user's latest message. Follow an explicit language request in that message.`,
-      lecture ? `Lecture material (use only when relevant):\n${lecture}` : "",
-      bank.length ? `Question bank:\n${JSON.stringify(bank).slice(0, 7000)}` : "",
       body.questionContext ? `The student asked about this exact question. Explain the answer, using their selected response if present:\n${JSON.stringify(body.questionContext).slice(0, 5000)}` : "",
     ].filter(Boolean).join("\n\n");
-    const contents = body.messages.slice(-6).map(m => ({
+    const contents = body.messages.slice(-4).map(m => ({
       role: m.role === "assistant" ? "model" : "user",
       parts: [{ text: String(m.text || "").slice(0, 5000) }],
     })).filter(m => m.parts[0].text);
-    if (!contents.length || contents.length > 6 || contents[contents.length - 1].role !== "user") {
+    if (!contents.length || contents.length > 4 || contents[contents.length - 1].role !== "user") {
       return res.status(400).json({ error: "A user message is required." });
     }
     let attachments;
@@ -174,9 +171,10 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: "Audio is missing or too large." });
     }
     parts = { contents: [{ role: "user", parts: [
-      { text: "Transcribe exactly as spoken. Detect Arabic, English, or both in the same recording. Keep each language in its original script. Return only the transcript." },
+      { text: "Transcribe the attached audio only. Return only the spoken words, with no explanation, preamble, or additional content. Preserve the original language and script." },
       { inline_data: { mime_type: mime, data: audio } },
     ] }] };
+    generationConfig = { temperature: 0, maxOutputTokens: 250 };
   } else {
     return res.status(400).json({ error: "Unknown action." });
   }
@@ -195,6 +193,7 @@ export default async function handler(req, res) {
     if (!upstream.ok) {
       const details = (await upstream.text()).slice(0, 2000);
       console.error("Gemini request failed:", { status: upstream.status, model, details });
+      if (action === "transcribe") return res.status(502).json({ error: `Audio transcription failed (AI server HTTP ${upstream.status}): ${details.slice(0, 500) || "unknown server error"}` });
       return res.status(502).json({ error: "The AI service could not answer. Please try again." });
     }
     if (action === "chat") {
@@ -293,6 +292,12 @@ export default async function handler(req, res) {
     return res.status(200).json({ text: cleanModelText(text) });
   } catch (error) {
     console.error("Gemini request error:", { model, name: error?.name, message: error?.message, stack: error?.stack });
+    if (action === "transcribe") {
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+      return res.status(timedOut ? 504 : 502).json({ error: timedOut
+        ? "Audio transcription timed out on the AI server. Try a shorter recording."
+        : `Could not reach the AI server for transcription: ${error?.message || "network error"}` });
+    }
     if (streaming) {
       if (!res.writableEnded) {
         res.write(`data: ${JSON.stringify({ error: "The AI service stopped responding. Please try again." })}\n\n`);
