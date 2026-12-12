@@ -64,6 +64,11 @@ export default async function handler(req, res) {
   if (!body || typeof body !== "object") return res.status(400).json({ error: "Invalid request." });
 
   const action = body.action;
+  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  if (!/^gemini-[A-Za-z0-9.-]+$/.test(model)) {
+    console.error("Invalid GEMINI_MODEL configuration:", model);
+    return res.status(500).json({ error: "AI model configuration is invalid." });
+  }
   let parts;
   let generationConfig = { temperature: 0.4, maxOutputTokens: action === "chat" ? 600 : 500 };
   if (action === "chat") {
@@ -119,8 +124,8 @@ export default async function handler(req, res) {
   let streaming = false;
   try {
     const url = action === "chat"
-      ? "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
-      : "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+      ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`
+      : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const upstream = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
@@ -128,7 +133,8 @@ export default async function handler(req, res) {
       signal: AbortSignal.timeout(25000),
     });
     if (!upstream.ok) {
-      console.error("Gemini request failed:", upstream.status);
+      const details = (await upstream.text()).slice(0, 2000);
+      console.error("Gemini request failed:", { status: upstream.status, model, details });
       return res.status(502).json({ error: "The AI service could not answer. Please try again." });
     }
     if (action === "chat") {
@@ -191,7 +197,7 @@ export default async function handler(req, res) {
     }
     return res.status(200).json({ text });
   } catch (error) {
-    console.error("Gemini request error:", error?.name || "unknown");
+    console.error("Gemini request error:", { model, name: error?.name, message: error?.message, stack: error?.stack });
     if (streaming) {
       if (!res.writableEnded) {
         res.write(`data: ${JSON.stringify({ error: "The AI service stopped responding. Please try again." })}\n\n`);

@@ -38,12 +38,14 @@ test("fails closed when the shared limiter is not configured", async () => {
 
 test("streams chat responses from Gemini", async () => {
   process.env.GEMINI_API_KEY = "test-key";
+  process.env.GEMINI_MODEL = "gemini-2.5-flash";
   process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
   process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
   const oldFetch = globalThis.fetch;
   globalThis.fetch = async url => String(url).includes("redis.test")
     ? Response.json({ result: [1, 14, 0] })
-    : new Response('data: {"candidates":[{"content":{"parts":[{"text":"Hello there"}]}}]}\n\n', { status: 200 });
+    : (assert.match(String(url), /models\/gemini-2\.5-flash:streamGenerateContent/),
+      new Response('data: {"candidates":[{"content":{"parts":[{"text":"Hello there"}]}}]}\n\n', { status: 200 }));
   try {
     const res = response();
     await handler({ method: "POST", headers: { "x-forwarded-for": "test-chat" }, body: {
@@ -54,6 +56,33 @@ test("streams chat responses from Gemini", async () => {
     assert.equal(res.writableEnded, true);
   } finally {
     globalThis.fetch = oldFetch;
+  }
+});
+
+test("uses GEMINI_MODEL and logs the upstream 404 details", async () => {
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.GEMINI_MODEL = "gemini-test-current";
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+  const oldFetch = globalThis.fetch;
+  const oldError = console.error;
+  let logged = "";
+  globalThis.fetch = async url => String(url).includes("redis.test")
+    ? Response.json({ result: [1, 14, 0] })
+    : (assert.match(String(url), /models\/gemini-test-current:generateContent/),
+      new Response('{"error":{"message":"model not found: gemini-test-current"}}', { status: 404 }));
+  console.error = (...args) => { logged = args.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" "); };
+  try {
+    const res = response();
+    await handler({ method: "POST", headers: { "x-forwarded-for": "test-model-404" }, body: {
+      action: "translate", text: "Translate this", target: "Arabic",
+    } }, res);
+    assert.equal(res.statusCode, 502);
+    assert.match(logged, /model not found: gemini-test-current/);
+    assert.match(logged, /gemini-test-current/);
+  } finally {
+    globalThis.fetch = oldFetch;
+    console.error = oldError;
   }
 });
 

@@ -13,6 +13,7 @@ The website can be public while its API keys remain private. **Never paste a rea
 5. In Google AI Studio, create a Gemini API key. Keep it private; do not send it to visitors.
 6. In Vercel, open the project → **Settings → Environment Variables**. Add these three variables, selecting Production (and Preview/Development if wanted):
    - `GEMINI_API_KEY` — the key from Google AI Studio
+   - `GEMINI_MODEL` — optional; defaults to `gemini-2.5-flash`
    - `UPSTASH_REDIS_REST_URL` — the Upstash REST URL
    - `UPSTASH_REDIS_REST_TOKEN` — the Upstash REST token
 7. Save the variables, then open **Deployments** and redeploy the latest deployment so it receives them.
