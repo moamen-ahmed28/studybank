@@ -70,7 +70,7 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "AI model configuration is invalid." });
   }
   let parts;
-  let generationConfig = { temperature: 0.4, maxOutputTokens: action === "chat" ? 600 : 500 };
+  let generationConfig = { temperature: 0.4, maxOutputTokens: action === "chat" ? 400 : 500 };
   if (action === "chat") {
     if (!Array.isArray(body.messages) || body.messages.length > 12) {
       return res.status(400).json({ error: "Invalid conversation." });
@@ -79,16 +79,16 @@ export default async function handler(req, res) {
     const lecture = String(body.lecture || "").slice(0, 18000);
     const bank = Array.isArray(body.bank) ? body.bank.slice(0, 30) : [];
     const context = [
-      "You are Lucid AI, an interactive and concise study companion. Answer general questions too; do not restrict yourself to the lecture.",
+      "You are Lucid AI, an interactive study companion. Answer general questions too; do not restrict yourself to the lecture. Usually answer concisely in 1-3 sentences. Give a detailed explanation or steps when the user asks for detail.",
       `Reply in ${lang}, matching the user's latest message when practical.`,
       lecture ? `Lecture material (use only when relevant):\n${lecture}` : "",
       bank.length ? `Question bank:\n${JSON.stringify(bank).slice(0, 7000)}` : "",
     ].filter(Boolean).join("\n\n");
-    const contents = body.messages.slice(-10).map(m => ({
+    const contents = body.messages.slice(-6).map(m => ({
       role: m.role === "assistant" ? "model" : "user",
       parts: [{ text: String(m.text || "").slice(0, 5000) }],
     })).filter(m => m.parts[0].text);
-    if (!contents.length || contents[contents.length - 1].role !== "user") {
+    if (!contents.length || contents.length > 6 || contents[contents.length - 1].role !== "user") {
       return res.status(400).json({ error: "A user message is required." });
     }
     parts = { systemInstruction: { parts: [{ text: context }] }, contents };

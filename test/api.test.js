@@ -38,22 +38,34 @@ test("fails closed when the shared limiter is not configured", async () => {
 
 test("streams chat responses from Gemini", async () => {
   process.env.GEMINI_API_KEY = "test-key";
-  process.env.GEMINI_MODEL = "gemini-2.5-flash";
+  process.env.GEMINI_MODEL = "gemini-3.1-flash-lite";
   process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
   process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
   const oldFetch = globalThis.fetch;
-  globalThis.fetch = async url => String(url).includes("redis.test")
-    ? Response.json({ result: [1, 14, 0] })
-    : (assert.match(String(url), /models\/gemini-2\.5-flash:streamGenerateContent/),
-      new Response('data: {"candidates":[{"content":{"parts":[{"text":"Hello there"}]}}]}\n\n', { status: 200 }));
+  let upstreamBody;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes("redis.test")) return Response.json({ result: [1, 14, 0] });
+    assert.match(String(url), /models\/gemini-3\.1-flash-lite:streamGenerateContent/);
+    upstreamBody = JSON.parse(options.body);
+    return new Response('data: {"candidates":[{"content":{"parts":[{"text":"Hello there"}]}}]}\n\n', { status: 200 });
+  };
   try {
     const res = response();
+    const messages = Array.from({ length: 8 }, (_, i) => ({
+      role: i % 2 ? "assistant" : "user",
+      text: `message ${i}`,
+    }));
+    messages[7] = { role: "user", text: "latest message" };
     await handler({ method: "POST", headers: { "x-forwarded-for": "test-chat" }, body: {
-      action: "chat", lang: "en", messages: [{ role: "user", text: "Hello" }],
+      action: "chat", lang: "en", messages,
     } }, res);
     assert.match(res.headers["Content-Type"], /text\/event-stream/);
     assert.match(res.body, /Hello there/);
     assert.equal(res.writableEnded, true);
+    assert.equal(upstreamBody.contents.length, 6);
+    assert.equal(upstreamBody.contents[5].parts[0].text, "latest message");
+    assert.equal(upstreamBody.generationConfig.maxOutputTokens, 400);
+    assert.match(upstreamBody.systemInstruction.parts[0].text, /1-3 sentences/);
   } finally {
     globalThis.fetch = oldFetch;
   }
