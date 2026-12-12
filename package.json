@@ -1,0 +1,9 @@
+{
+  "name": "studybank",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vercel dev",
+    "test": "node --test"
+  }
+}
