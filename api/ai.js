@@ -64,7 +64,7 @@ export default async function handler(req, res) {
   if (!body || typeof body !== "object") return res.status(400).json({ error: "Invalid request." });
 
   const action = body.action;
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
   if (!/^gemini-[A-Za-z0-9.-]+$/.test(model)) {
     console.error("Invalid GEMINI_MODEL configuration:", model);
     return res.status(500).json({ error: "AI model configuration is invalid." });
